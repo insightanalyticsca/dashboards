@@ -978,20 +978,57 @@ export default {
         try {
           var rawPages = cumulative.pages || {};
           var pages = {};
+          var pagesDetail = []; // for HTML view
+          // Build ipGeo lookup from visit log for geo data
+          var ipGeoMap = {};
+          try {
+            const bv = await readVisitLogKV(env);
+            [...bv, ...visitLog].forEach(function(v) {
+              if (v.ip && !ipGeoMap[v.ip]) {
+                ipGeoMap[v.ip] = { country: v.country || 'unknown', city: v.city || 'unknown', asn: v.asn || 0, asOrganization: v.asOrganization || '' };
+              }
+            });
+          } catch(e2) {}
+
           for (var pg in rawPages) {
-            // Only count /insights/, /demos/, and /dashboards-preview/ pages
             if (!pg.startsWith('/insights/') && !pg.startsWith('/demos/') && !pg.startsWith('/dashboards-preview/')) continue;
             var ipMap = rawPages[pg];
             if (!ipMap) continue;
-            // Count unique IPs, excluding blacklisted ones
             var uniqueCount = 0;
+            var geoList = [];
             for (var pip in ipMap) {
-              if (!isIpExcluded(pip)) uniqueCount++;
+              if (!isIpExcluded(pip)) {
+                uniqueCount++;
+                var geo = ipGeoMap[pip];
+                if (geo) {
+                  var loc = geo.city !== 'unknown' ? geo.city + ', ' + geo.country : geo.country;
+                  if (geo.asOrganization) loc += ' (' + geo.asOrganization + ')';
+                  geoList.push(loc);
+                }
+              }
             }
-            if (uniqueCount > 0) pages[pg] = uniqueCount;
+            if (uniqueCount > 0) {
+              pages[pg] = uniqueCount;
+              pagesDetail.push({ page: pg, visitors: uniqueCount, geo: geoList });
+            }
           }
+          pagesDetail.sort(function(a, b) { return b.visitors - a.visitors; });
+
+          // If the request wants HTML (Accept header or &format=html), return a pretty page
+          var acceptHeader = request.headers.get('accept') || '';
+          var formatParam = url.searchParams.get('format') || '';
+          if (formatParam === 'html' || (acceptHeader.indexOf('text/html') !== -1 && formatParam !== 'json')) {
+            var rows = pagesDetail.map(function(d) {
+              var geoStr = d.geo.length > 0 ? d.geo.slice(0, 5).join(' · ') + (d.geo.length > 5 ? ' +' + (d.geo.length - 5) + ' more' : '') : '—';
+              return '<tr><td class="page"><a href="https://insight-analytics.ca' + d.page + '" target="_blank">' + d.page + '</a></td><td class="count">' + d.visitors + '</td><td class="geo">' + geoStr + '</td></tr>';
+            }).join('');
+            var html = '<!DOCTYPE html><html><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Page Stats — Insight Analytics</title><style>body{font-family:Inter,-apple-system,sans-serif;background:#0f172a;color:#e2e8f0;margin:0;padding:40px 20px}h1{font-size:1.4rem;margin:0 0 4px}p.sub{color:#64748b;font-size:.85rem;margin:0 0 24px}table{width:100%;max-width:900px;margin:0 auto;border-collapse:collapse}th{text-align:left;font-size:.72rem;text-transform:uppercase;letter-spacing:.06em;color:#64748b;padding:8px 12px;border-bottom:1px solid #1e293b}td{padding:10px 12px;border-bottom:1px solid #1e293b;font-size:.9rem}td.page a{color:#818cf8;text-decoration:none;word-break:break-all}td.page a:hover{color:#a5b4fc}td.count{text-align:center;font-weight:700;color:#06b6d4;font-size:1rem}td.geo{color:#94a3b8;font-size:.82rem;max-width:400px}.total{margin-top:24px;text-align:center;color:#64748b;font-size:.82rem}</style></head><body><h1>Page Stats — All-Time Unique Visitors</h1><p class="sub">Generated ' + new Date().toISOString() + ' · ' + pagesDetail.length + ' pages · respects all IP/UID/CIDR blacklists</p><table><thead><tr><th>Page</th><th style="text-align:center">Unique Visitors</th><th>Geo (top 5)</th></tr></thead><tbody>' + rows + '</tbody></table><p class="total">Total tracked pages: ' + pagesDetail.length + '</p></body></html>';
+            return new Response(html, { status: 200, headers: { 'Content-Type': 'text/html; charset=utf-8', ...corsHeaders(origin) } });
+          }
+
           return new Response(JSON.stringify({
             pages: pages,
+            pagesDetail: pagesDetail,
             window: 'all-time',
             generatedAt: new Date().toISOString()
           }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
