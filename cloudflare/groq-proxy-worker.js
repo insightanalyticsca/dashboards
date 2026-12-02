@@ -991,7 +991,7 @@ export default {
           } catch(e2) {}
 
           for (var pg in rawPages) {
-            if (pg !== '/' && !pg.startsWith('/insights/') && !pg.startsWith('/demos/') && !pg.startsWith('/dashboards-preview/') && !pg.startsWith('/solutions-showcase/') && !pg.startsWith('/faq/')) continue;
+            if (pg !== '/' && !pg.startsWith('/insights/') && !pg.startsWith('/demos/') && !pg.startsWith('/dashboards-preview/') && !pg.startsWith('/solutions-showcase/') && !pg.startsWith('/faq/') && !pg.startsWith('click:')) continue;
             var ipMap = rawPages[pg];
             if (!ipMap) continue;
             var uniqueCount = 0;
