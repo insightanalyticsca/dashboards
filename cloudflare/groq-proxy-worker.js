@@ -991,7 +991,7 @@ export default {
           } catch(e2) {}
 
           for (var pg in rawPages) {
-            if (!pg.startsWith('/insights/') && !pg.startsWith('/demos/') && !pg.startsWith('/dashboards-preview/')) continue;
+            if (pg !== '/' && !pg.startsWith('/insights/') && !pg.startsWith('/demos/') && !pg.startsWith('/dashboards-preview/') && !pg.startsWith('/solutions-showcase/') && !pg.startsWith('/faq/')) continue;
             var ipMap = rawPages[pg];
             if (!ipMap) continue;
             var uniqueCount = 0;
