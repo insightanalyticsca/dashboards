@@ -10,10 +10,16 @@ them via the Netlify API.
 import json, sys, time, urllib.request, urllib.error, hashlib, os
 from pathlib import Path
 
-TOKEN = 'nfp_4FQfq4gZLQqTm5TKHvepANqBAu8JQ1h20953'
-SITE_ID = '66437739-8442-4dab-a739-a8c5abdef192'
+TOKEN = os.environ.get('NETLIFY_AUTH_TOKEN', '')
+SITE_ID = os.environ.get('NETLIFY_SITE_ID', '66437739-8442-4dab-a739-a8c5abdef192')
 API = 'https://api.netlify.com/api/v1'
-REPO = Path('/home/z/my-project')
+REPO = Path(__file__).resolve().parent.parent  # gh-pages-live root
+if not TOKEN:
+    print('FATAL: NETLIFY_AUTH_TOKEN env var not set — cannot authenticate to Netlify API.')
+    print('       The previous hardcoded PAT was revoked. Generate a fresh PAT in the new')
+    print('       Netlify account (User settings → Applications → Personal access tokens),')
+    print('       then run:  NETLIFY_AUTH_TOKEN=<pat> python3 scripts/deploy_all_edge_functions.py')
+    sys.exit(2)
 
 # Files to deploy — edge functions + netlify.toml
 FILES = [
