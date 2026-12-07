@@ -23,7 +23,8 @@ const GROQ_URL = 'https://api.groq.com/openai/v1/chat/completions';
 const DEFAULT_MODEL = 'qwen/qwen3.8-27b';
 const CACHE_TTL_MS = 24 * 60 * 60 * 1000;
 const VERIFY_MAX_TOKENS = 5;
-const ADMIN_PASSWORD = 'Domino88!!';
+// ADMIN_PASSWORD is read from env.ADMIN_PASSWORD inside fetch() — fail-closed if unset.
+// (Previously hardcoded as 'Domino88!!'; that value leaked into public git history.)
 const VISIT_RETENTION_MS = 72 * 60 * 60 * 1000;
 const MAX_VISITS = 500;
 const MAX_VISITS_KV = 2000;
@@ -225,6 +226,95 @@ function isIpExcluded(ip) {
   if (isIPv6Excluded(ip)) return true;
   return false;
 }
+
+// ─── Hard IP blocklist (returns 403 immediately) ──────────────────────────
+// Distinct from EXCLUDED_IPS / EXCLUDED_CIDRS above (which is just "don't
+// count" — the request still goes through to Groq). BLOCKED_IP_RANGES rejects
+// the request at the edge before ANY logging, CORS, or Groq forwarding. Use
+// /24 prefix entries to catch rotating last-octets. Add the exact /32 to
+// BLOCKED_IPS_EXACT when you want to nail one host without catching neighbors.
+//
+// Mirrors the same logic now live on netlify/edge-functions/groq-proxy.js.
+//
+// 2026-12-05 — added 207.166.160.0/24 per keyless-hunt probe report.
+// 2026-12-06 — added 103.218.243.0/24 per UCLOUD HK dictionary-scanner report
+//              (10 deep-path hits in 2s, spoofed iPhone UA, referrer=self).
+const BLOCKED_IP_RANGES = [
+  '207.166.160.',   // keyless-hunt probes — blocked 2026-12-05
+  '103.218.243.',   // UCLOUD HK dictionary scanner — blocked 2026-12-06
+];
+const BLOCKED_IPS_EXACT = new Set([
+  // exact /32 blocks go here
+]);
+
+// ─── Monitored IPs (logged + tagged, NOT blocked) ──────────────────────────
+// Watch for repeat hits over 24h to confirm legitimate returning visitor vs
+// a different automated source. Does not affect the request.
+//
+// 2026-12-05 — added 91.158.47.0/24 (24h watch per user report).
+const MONITORED_IP_RANGES = [
+  '91.158.47.',     // monitor 24h — confirm legit vs bot
+];
+
+// Mirror of getClientIp in the netlify version — kept separate so the early
+// block check (which runs BEFORE logVisit) can see the same client IP without
+// refactoring the existing hot path. Priority order matches Fastly/CDN best
+// practice (Fastly-Client-IP first, then XFF leftmost, etc.).
+function getClientIp(request) {
+  const headers = request.headers;
+  var ip = headers.get('fastly-client-ip') ||
+           (headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+           headers.get('x-real-ip') ||
+           headers.get('x-nf-client-connection-ip') ||
+           headers.get('cf-connecting-ip') ||
+           'unknown';
+  return ip.replace(/^\[|\]$/g, '').trim();
+}
+
+function isBlockedIp(ip) {
+  if (!ip || ip === 'unknown') return false;
+  if (BLOCKED_IPS_EXACT.has(ip)) return true;
+  for (const prefix of BLOCKED_IP_RANGES) {
+    if (ip.startsWith(prefix)) return true;
+  }
+  return false;
+}
+
+function getMonitoredTag(ip) {
+  if (!ip || ip === 'unknown') return null;
+  for (const prefix of MONITORED_IP_RANGES) {
+    if (ip.startsWith(prefix)) return prefix + '0/24';
+  }
+  return null;
+}
+
+// ─── Probe-path detector ───────────────────────────────────────────────────
+// "Keyless-hunt" scanners enumerate paths looking for leaked secrets / creds
+// (.env, .git/config, .aws/credentials, wp-admin, xmlrpc, etc.). Hard-403
+// these regardless of IP — catches the scanner even when it rotates across
+// subnets. Legit paths (including /.well-known/security.txt) are explicitly
+// allowed.
+const PROBE_PATH_PATTERNS = [
+  /^\/\.env(\.|$)/i,
+  /^\/\.git(\/|$)/i,
+  /^\/\.aws(\/|$)/i,
+  /^\/\.ssh(\/|$)/i,
+  /^\/\.config(\/|$)/i,
+  /^\/\.netlify(\/|$)/i,
+  /^\/wp-admin/i,
+  /^\/xmlrpc\.php/i,
+  /^\/credentials?/i,
+  /^\/api[-_]?keys?/i,
+  /^\/\.well-known\/(?!security\.txt)/i,
+];
+function isProbePath(pathname) {
+  return PROBE_PATH_PATTERNS.some(re => re.test(pathname));
+}
+
+// Blocked-request counter — surfaced in op=stats so the admin panel can see
+// how many probes the edge is rejecting. Reset on worker recycle (in-memory;
+// same lifetime as `cumulative`).
+var blockedStats = { total: 0, byPath: 0, byIp: {} };
 
 // ─── Excluded visitor UUIDs (added 2026-11-10) ──────────────────────────
 // IP-based exclusion doesn't work for visitors whose IP rotates — e.g.
@@ -929,7 +1019,41 @@ async function sha256(text) {
 export default {
   async fetch(request, env, ctx) {
     const origin = request.headers.get('origin') || '';
-    const url = new URL(request.url);
+
+    // ─── ADMIN_PASSWORD from env (fail-closed if unset) ───────────────────
+    // Previously hardcoded as 'Domino88!!' — that value leaked into public
+    // git history and is no longer trustworthy. The Netlify edge function
+    // was already switched to Deno.env.get('ADMIN_PASSWORD'); this mirrors
+    // that change. If the env var is not set, all password-protected
+    // endpoints (op=reset, op=devices, op=visits) return 403.
+    const ADMIN_PASSWORD = env.ADMIN_PASSWORD || '';
+
+    // ─── Hard edge block (before any logging / CORS / Groq forwarding) ───
+    // Returns 403 immediately for: (a) probe paths (keyless-hunt scanners),
+    // (b) hard-blocked IP ranges. Blocked requests are NOT logged as visits
+    // (keeps the visit log clean of scanner noise) but are counted in
+    // blockedStats (visible via op=stats under .blocked).
+    const __earlyUrl = new URL(request.url);
+    const __earlyPath = __earlyUrl.pathname;
+    if (isProbePath(__earlyPath)) {
+      blockedStats.total++;
+      blockedStats.byPath++;
+      return new Response(JSON.stringify({ error: 'Forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json', 'X-Block-Reason': 'probe-path', ...corsHeaders(origin) }
+      });
+    }
+    const __earlyIp = getClientIp(request);
+    if (isBlockedIp(__earlyIp)) {
+      blockedStats.total++;
+      blockedStats.byIp[__earlyIp] = (blockedStats.byIp[__earlyIp] || 0) + 1;
+      return new Response(JSON.stringify({ error: 'Forbidden' }), {
+        status: 403,
+        headers: { 'Content-Type': 'application/json', 'X-Block-Reason': 'blocked-ip', 'X-Blocked-Ip': __earlyIp, ...corsHeaders(origin) }
+      });
+    }
+
+    const url = __earlyUrl;
     const op = url.searchParams.get('op');
     const isPost = request.method === 'POST';
 
@@ -960,7 +1084,7 @@ export default {
       // op=reset
       if (op === 'reset') {
         const pwd = url.searchParams.get('password') || '';
-        if (pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        if (!ADMIN_PASSWORD || pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         cumulative = { totalVisits: 0, ips: {}, devices: {}, uuids: {}, pages: {}, sites: { main: { totalVisits: 0, ips: {}, devices: {}, uuids: {} }, dashboards: { totalVisits: 0, ips: {}, devices: {}, uuids: {} } } };
         visitLog.length = 0;
         kvLoaded = true;
@@ -1045,6 +1169,7 @@ export default {
           devices: Object.keys(cumulative.devices || {}).length,
           ips: Object.keys(cumulative.ips || {}).length,
           visits: cumulative.totalVisits || 0,
+          blocked: { total: blockedStats.total, byPath: blockedStats.byPath, byIp: blockedStats.byIp },
           sites: {
             main: { devices: Object.keys((sites.main||{}).devices||{}).length, ips: Object.keys((sites.main||{}).ips||{}).length, visits: (sites.main||{}).totalVisits || 0 },
             dashboards: { devices: Object.keys((sites.dashboards||{}).devices||{}).length, ips: Object.keys((sites.dashboards||{}).ips||{}).length, visits: (sites.dashboards||{}).totalVisits || 0 }
@@ -1055,7 +1180,7 @@ export default {
       // op=devices
       if (op === 'devices') {
         const pwd = url.searchParams.get('password') || '';
-        if (pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        if (!ADMIN_PASSWORD || pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         if (!kvLoaded) await readCumulative(env);
         const siteFilter = url.searchParams.get('site');
         var bucket = cumulative; var bucketLabel = 'combined';
@@ -1075,7 +1200,7 @@ export default {
       // op=visits
       if (op === 'visits') {
         const pwd = url.searchParams.get('password') || '';
-        if (pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        if (!ADMIN_PASSWORD || pwd !== ADMIN_PASSWORD) return new Response(JSON.stringify({ error: 'Unauthorized' }), { status: 403, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         if (!kvLoaded) await readCumulative(env);
         const bv = await readVisitLogKV(env);
         const merged = [...bv, ...visitLog];
