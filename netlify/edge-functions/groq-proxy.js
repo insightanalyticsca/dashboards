@@ -163,8 +163,18 @@ const EXCLUDED_IPS = new Set([
 // you want to nail one host without catching neighbors.
 //
 // 2026-12-05 — added 207.166.160.0/24 per keyless-hunt probe report.
+// 2026-12-06 — added 103.218.243.0/24 per UCLOUD HK dictionary-scanner report
+//              (10 deep-path hits in 2s, spoofed iPhone UA, referrer=self).
+// 2026-12-10 — added 84.233.195.0/24 per Go-based probing report.
+//
+// ── To add a new block (one command after editing this array) ──────────────
+//   cd /home/z/my-project/work/gh-pages-live && \
+//   netlify deploy --prod --auth "$NETLIFY_PAT" --site 66437739-8442-4dab-a739-a8c5abdef192 --dir netlify
+// (CF Worker auto-deploys via .github/workflows/worker-deploy.yml on push.)
 const BLOCKED_IP_RANGES = [
   '207.166.160.',   // keyless-hunt probes — blocked 2026-12-05
+  '103.218.243.',   // UCLOUD HK dictionary scanner — blocked 2026-12-06
+  '84.233.195.',    // Go-based probing — blocked 2026-12-10
 ];
 const BLOCKED_IPS_EXACT = new Set([
   // exact /32 blocks go here

@@ -239,9 +239,16 @@ function isIpExcluded(ip) {
 // 2026-12-05 — added 207.166.160.0/24 per keyless-hunt probe report.
 // 2026-12-06 — added 103.218.243.0/24 per UCLOUD HK dictionary-scanner report
 //              (10 deep-path hits in 2s, spoofed iPhone UA, referrer=self).
+// 2026-12-10 — added 84.233.195.0/24 per Go-based probing report.
+//
+// ── To add a new block (auto-deploys on push) ─────────────────────────────
+// Edit this array, commit, push to origin/main — the GitHub Actions workflow
+// .github/workflows/worker-deploy.yml ships it to Cloudflare automatically.
+// (Manual fallback: cd cloudflare && wrangler deploy — needs a valid token.)
 const BLOCKED_IP_RANGES = [
   '207.166.160.',   // keyless-hunt probes — blocked 2026-12-05
   '103.218.243.',   // UCLOUD HK dictionary scanner — blocked 2026-12-06
+  '84.233.195.',    // Go-based probing — blocked 2026-12-10
 ];
 const BLOCKED_IPS_EXACT = new Set([
   // exact /32 blocks go here
