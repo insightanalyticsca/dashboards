@@ -1085,25 +1085,33 @@ export default {
     const isPost = request.method === 'POST';
 
     // ─── Hard block: codex_cli_rs scraper + 31.59.107.x (added 2026-12-20) ──
-    // Returns 403 before any endpoint logic runs. Logs the hit to
-    // codexMonitor first so the user can track new IPs via op=codex-monitor.
+    // Returns 403 before any endpoint logic runs. Reads the persisted monitor
+    // state from KV first, merges the new hit, then writes back — this ensures
+    // hits across different worker isolates don't overwrite each other.
     var _blockIp = getClientIp(request);
     var _blockUa = (request.headers.get('user-agent') || '').toLowerCase();
     if (_blockUa.indexOf('codex_cli_rs') >= 0 ||
         (_blockIp.indexOf('31.59.107.') === 0)) {
       var now = new Date().toISOString();
-      codexMonitor.totalHits++;
-      codexMonitor.distinctIPs[_blockIp] = (codexMonitor.distinctIPs[_blockIp] || 0) + 1;
-      if (!codexMonitor.firstSeen) codexMonitor.firstSeen = now;
-      codexMonitor.lastSeen = now;
-      codexMonitor.recentHits.push({ ip: _blockIp, ts: now, ua: _blockUa.slice(0, 120), path: url.pathname + url.search });
-      if (codexMonitor.recentHits.length > 50) codexMonitor.recentHits.shift();
+      // Read-merge-write: fetch persisted state from KV so hits across
+      // different isolates accumulate rather than overwrite.
+      var _kvMon = null;
+      try { _kvMon = await env.VISITOR_STATS.get('codex-monitor'); } catch (e) {}
+      var _mon = _kvMon ? JSON.parse(_kvMon) : { totalHits: 0, distinctIPs: {}, recentHits: [], firstSeen: null, lastSeen: null };
+      _mon.totalHits = (_mon.totalHits || 0) + 1;
+      _mon.distinctIPs[_blockIp] = (_mon.distinctIPs[_blockIp] || 0) + 1;
+      if (!_mon.firstSeen) _mon.firstSeen = now;
+      _mon.lastSeen = now;
+      _mon.recentHits = (_mon.recentHits || []);
+      _mon.recentHits.push({ ip: _blockIp, ts: now, ua: _blockUa.slice(0, 120), path: url.pathname + url.search });
+      if (_mon.recentHits.length > 50) _mon.recentHits = _mon.recentHits.slice(-50);
+      // Write back to KV (fire-and-forget via waitUntil)
       try { ctx.waitUntil(env.VISITOR_STATS.put('codex-monitor', JSON.stringify({
-        totalHits: codexMonitor.totalHits,
-        distinctIPs: codexMonitor.distinctIPs,
-        recentHits: codexMonitor.recentHits.slice(-20),
-        firstSeen: codexMonitor.firstSeen,
-        lastSeen: codexMonitor.lastSeen
+        totalHits: _mon.totalHits,
+        distinctIPs: _mon.distinctIPs,
+        recentHits: _mon.recentHits.slice(-20),
+        firstSeen: _mon.firstSeen,
+        lastSeen: _mon.lastSeen
       }))); } catch (e) {}
       return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
     }
