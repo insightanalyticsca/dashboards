@@ -174,7 +174,13 @@ const EXCLUDED_CIDRS = [
   // Both have spoofed Referer headers, no JS UID, cloud IP + real UA.
   // Blocking both /24s to catch any rotation within those ranges.
   '35.95.41.0/24',
-  '52.13.115.0/24'
+  '52.13.115.0/24',
+
+  // codex_cli_rs scraper subnet (added 2026-12-20).
+  // User requested block after observing automated noise from 31.59.107.x
+  // hitting the site with the `codex_cli_rs` user agent. Blocking the
+  // whole /24 to catch any rotation within the range.
+  '31.59.107.0/24'
 ];
 
 // Convert an IPv4 dotted-quad string to a 32-bit unsigned integer.
@@ -343,6 +349,30 @@ const EXCLUDED_UIDS = new Set([
   'v-mvpf1vqt-20uje2tf',    // owner's iPhone (Cloudflare WARP, Toronto) — added 2026-11-10
   'v-mw8jj5kk-bzg6zmwh'     // bitdiscovery.com security scanner (AWS Ashburn) — added 2026-11-10
 ]);
+
+// ─── codex_cli_rs scraper monitor (added 2026-12-20) ────────────────────
+// Tracks hits from the codex_cli_rs user agent so the user can spot new
+// IPs appearing in the next 24h. Incremented BEFORE the 403 is returned,
+// so even rejected requests are counted. Exposed via op=codex-monitor
+// (public, no password — only aggregate scraper stats, no visitor data).
+var codexMonitor = {
+  totalHits: 0,
+  distinctIPs: {},   // { ip: count }
+  recentHits: [],     // [{ ip, ts, ua, path }...] last 50
+  firstSeen: null,
+  lastSeen: null
+};
+
+function getClientIp(request) {
+  var headers = request.headers;
+  var ip = headers.get('fastly-client-ip') ||
+           (headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
+           headers.get('x-real-ip') ||
+           headers.get('x-nf-client-connection-ip') ||
+           headers.get('cf-connecting-ip') ||
+           'unknown';
+  return ip.replace(/^\[|\]$/g, '').trim();
+}
 
 function corsHeaders(origin) {
   const allow = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
@@ -614,7 +644,8 @@ function isBotUA(ua) {
     'censys',           // Censys — internet-wide scanner
     'shodan',           // Shodan — search engine for IoT/scanners
     'l9scan',           // L9scan — leak scan tool
-    'nuclei'            // Nuclei — template-based scanner
+    'nuclei',            // Nuclei — template-based scanner
+    'codex_cli_rs'       // codex_cli_rs — automated scraper (added 2026-12-20)
   ];
   for (var i = 0; i < patterns.length; i++) {
     if (lower.indexOf(patterns[i]) >= 0) return true;
@@ -1064,8 +1095,32 @@ export default {
     const op = url.searchParams.get('op');
     const isPost = request.method === 'POST';
 
+    // ─── Hard block: codex_cli_rs scraper + 31.59.107.x (added 2026-12-20) ──
+    // Returns 403 before any endpoint logic runs. Logs the hit to
+    // codexMonitor first so the user can track new IPs via op=codex-monitor.
+    var _blockIp = getClientIp(request);
+    var _blockUa = (request.headers.get('user-agent') || '').toLowerCase();
+    if (_blockUa.indexOf('codex_cli_rs') >= 0 ||
+        (_blockIp.indexOf('31.59.107.') === 0)) {
+      var now = new Date().toISOString();
+      codexMonitor.totalHits++;
+      codexMonitor.distinctIPs[_blockIp] = (codexMonitor.distinctIPs[_blockIp] || 0) + 1;
+      if (!codexMonitor.firstSeen) codexMonitor.firstSeen = now;
+      codexMonitor.lastSeen = now;
+      codexMonitor.recentHits.push({ ip: _blockIp, ts: now, ua: _blockUa.slice(0, 120), path: url.pathname + url.search });
+      if (codexMonitor.recentHits.length > 50) codexMonitor.recentHits.shift();
+      try { ctx.waitUntil(env.VISITOR_STATS.put('codex-monitor', JSON.stringify({
+        totalHits: codexMonitor.totalHits,
+        distinctIPs: codexMonitor.distinctIPs,
+        recentHits: codexMonitor.recentHits.slice(-20),
+        firstSeen: codexMonitor.firstSeen,
+        lastSeen: codexMonitor.lastSeen
+      }))); } catch (e) {}
+      return new Response('Forbidden', { status: 403, headers: { 'Content-Type': 'text/plain' } });
+    }
+
     // Log visits (only for beacon/page-loads, not polling/admin)
-    if (!isPost && op !== 'visits' && op !== 'stats' && op !== 'devices' && op !== 'models' && op !== 'reset' && op !== 'request-download-token' && op !== 'download-demo' && op !== 'page-stats') {
+    if (!isPost && op !== 'visits' && op !== 'stats' && op !== 'devices' && op !== 'models' && op !== 'reset' && op !== 'request-download-token' && op !== 'download-demo' && op !== 'page-stats' && op !== 'codex-monitor') {
       if (!kvLoaded) await readCumulative(env);
       await logVisit(request, env, ctx);
       // Use ctx.waitUntil to keep the runtime alive for the visit-log write
@@ -1233,6 +1288,25 @@ export default {
         recent = recent.map(v => Object.assign({}, v, { ip: redactIp(v.ip) }));
         var cs = (sf && cumulative.sites && cumulative.sites[sf]) ? cumulative.sites[sf] : cumulative;
         return new Response(JSON.stringify({ count: recent.length, visits: recent, site: sf||'combined', retentionHours: 72, source: 'cloudflare-kv', cumulative: { totalVisits: cs.totalVisits||0, distinctIPs: Object.keys(cs.ips||{}).length, distinctDevices: Object.keys(cs.devices||{}).length, ipCounts: Object.fromEntries(Object.entries(cs.ips||{}).map(([ip,c]) => [redactIp(ip), c])), deviceCounts: cs.devices||{} }, edge: request.cf?.country || ctx.cf?.country || 'unknown', capturedAt: new Date().toISOString() }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+      }
+
+      // op=codex-monitor — public endpoint exposing codex_cli_rs scraper stats
+      // (added 2026-12-20). No visitor data, only aggregate scraper hit counts
+      // + recent scraper IPs/UAs so the user can spot new instances.
+      if (op === 'codex-monitor') {
+        var blob2 = null;
+        try { blob2 = await env.VISITOR_STATS.get('codex-monitor'); } catch (e) {}
+        var mon = blob2 ? JSON.parse(blob2) : {
+          totalHits: codexMonitor.totalHits,
+          distinctIPs: codexMonitor.distinctIPs,
+          recentHits: codexMonitor.recentHits.slice(-20),
+          firstSeen: codexMonitor.firstSeen,
+          lastSeen: codexMonitor.lastSeen
+        };
+        return new Response(JSON.stringify(mon, null, 2), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) }
+        });
       }
 
       // op=models
