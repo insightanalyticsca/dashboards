@@ -363,17 +363,6 @@ var codexMonitor = {
   lastSeen: null
 };
 
-function getClientIp(request) {
-  var headers = request.headers;
-  var ip = headers.get('fastly-client-ip') ||
-           (headers.get('x-forwarded-for') || '').split(',')[0].trim() ||
-           headers.get('x-real-ip') ||
-           headers.get('x-nf-client-connection-ip') ||
-           headers.get('cf-connecting-ip') ||
-           'unknown';
-  return ip.replace(/^\[|\]$/g, '').trim();
-}
-
 function corsHeaders(origin) {
   const allow = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
   return {
