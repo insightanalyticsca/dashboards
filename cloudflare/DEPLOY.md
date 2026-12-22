@@ -132,7 +132,7 @@ Files to update:
 curl https://groq-proxy.<your-subdomain>.workers.dev/groq-proxy
 
 # Reset visitor counter
-curl "https://groq-proxy.<your-subdomain>.workers.dev/groq-proxy?op=reset&password=Domino88!!"
+curl "https://groq-proxy.<your-subdomain>.workers.dev/groq-proxy?op=reset&password=<your-admin-password>"
 
 # Check stats (should show 0 after reset)
 curl "https://groq-proxy.<your-subdomain>.workers.dev/groq-proxy?op=stats"
