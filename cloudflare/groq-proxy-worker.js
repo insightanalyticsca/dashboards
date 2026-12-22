@@ -29,6 +29,28 @@ const VISIT_RETENTION_MS = 72 * 60 * 60 * 1000;
 const MAX_VISITS = 500;
 const MAX_VISITS_KV = 2000;
 
+// ── Runtime i18n (op=geo / op=translate) ─────────────────────────────
+// Country (Cloudflare request.cf.country, ISO 3166-1 alpha-2) → UI language
+// for the homepage translation switch. Absent countries default to English.
+const I18N_LANGS = ['es', 'fr', 'de', 'pt', 'ru'];
+const I18N_LANG_NAMES = { es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese', ru: 'Russian' };
+const COUNTRY_TO_LANG = {
+  // Spanish (US included: ~43M Spanish speakers, largest Spanish-speaking
+  // population after Mexico — flip to en by deleting the US line if unwanted)
+  US: 'es', MX: 'es', ES: 'es', AR: 'es', CO: 'es', CL: 'es', PE: 'es', VE: 'es', EC: 'es', BO: 'es',
+  PY: 'es', UY: 'es', CR: 'es', PA: 'es', GT: 'es', HN: 'es', SV: 'es', NI: 'es', DO: 'es', CU: 'es',
+  // French
+  FR: 'fr', BE: 'fr', MC: 'fr', SN: 'fr', CI: 'fr', ML: 'fr', BF: 'fr', NE: 'fr', TG: 'fr', BJ: 'fr',
+  CD: 'fr', CG: 'fr', GA: 'fr', CM: 'fr', MG: 'fr', HT: 'fr', RW: 'fr', GN: 'fr', DZ: 'fr', MA: 'fr',
+  // German
+  DE: 'de', AT: 'de', CH: 'de', LI: 'de', LU: 'de',
+  // Portuguese
+  BR: 'pt', PT: 'pt', AO: 'pt', MZ: 'pt', CV: 'pt', GW: 'pt', ST: 'pt', TL: 'pt',
+  // Russian
+  RU: 'ru', BY: 'ru', KZ: 'ru', KG: 'ru', TJ: 'ru', UZ: 'ru', TM: 'ru', AZ: 'ru', AM: 'ru', GE: 'ru',
+  MD: 'ru', UA: 'ru', LV: 'ru', LT: 'ru', EE: 'ru'
+};
+
 // Browser-like headers for outbound Groq calls. Groq's edge rejects the
 // default `Cloudflare-Workers` UA with a generic 403 Forbidden (verified
 // Oct 2026 — same key works from Netlify edge and from curl with a real
@@ -1117,7 +1139,7 @@ export default {
     }
 
     // Log visits (only for beacon/page-loads, not polling/admin)
-    if (!isPost && op !== 'visits' && op !== 'stats' && op !== 'devices' && op !== 'models' && op !== 'reset' && op !== 'request-download-token' && op !== 'download-demo' && op !== 'page-stats' && op !== 'codex-monitor') {
+    if (!isPost && op !== 'visits' && op !== 'stats' && op !== 'devices' && op !== 'models' && op !== 'reset' && op !== 'request-download-token' && op !== 'download-demo' && op !== 'page-stats' && op !== 'codex-monitor' && op !== 'geo') {
       if (!kvLoaded) await readCumulative(env);
       await logVisit(request, env, ctx);
       // Use ctx.waitUntil to keep the runtime alive for the visit-log write
@@ -1138,6 +1160,17 @@ export default {
       if (op === 'beacon') {
         return new Response(new Uint8Array([0x47,0x49,0x46,0x38,0x39,0x61,0x01,0x00,0x01,0x00,0x80,0x00,0x00,0xff,0xff,0xff,0x21,0xf9,0x04,0x01,0x00,0x00,0x00,0x00,0x2c,0x00,0x00,0x00,0x00,0x01,0x00,0x01,0x00,0x00,0x02,0x02,0x44,0x01,0x00,0x3b]),
           { status: 200, headers: { 'Content-Type': 'image/gif', ...corsHeaders(origin) } });
+      }
+
+      // op=geo — visitor country → UI language for runtime i18n (no Groq key
+      // needed; served from Cloudflare's request.cf at the edge).
+      if (op === 'geo') {
+        const country = (request.cf && request.cf.country) || (ctx && ctx.cf && ctx.cf.country) || '';
+        const lang = COUNTRY_TO_LANG[country] || 'en';
+        return new Response(JSON.stringify({ country: country, lang: lang, ts: Date.now() }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=3600', ...corsHeaders(origin) }
+        });
       }
 
       // op=reset
@@ -1608,6 +1641,83 @@ export default {
       const GROQ_KEY = env.GROQ_API_KEY;
       if (!GROQ_KEY) return new Response(JSON.stringify({ error: 'GROQ_API_KEY not set' }), { status: 500, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
       const body = await request.json();
+
+      // op=translate — runtime i18n for the homepage language switch.
+      // Groq Llama 3.3 70B in JSON mode; results cached in KV per
+      // (lang, sha256(strings)) so repeat visitors get ~50ms responses.
+      if (op === 'translate') {
+        const lang = String(body.lang || '');
+        const strings = (body.strings && typeof body.strings === 'object') ? body.strings : {};
+        const keys = Object.keys(strings);
+        if (!I18N_LANGS.includes(lang)) {
+          return new Response(JSON.stringify({ error: 'unsupported lang', supported: I18N_LANGS }), { status: 400, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+        if (!keys.length) {
+          return new Response(JSON.stringify({ lang: lang, translations: {} }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+        const payload = JSON.stringify(strings);
+        if (keys.length > 200 || payload.length > 200 * 1024) {
+          return new Response(JSON.stringify({ error: 'payload too large', keys: keys.length }), { status: 413, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+
+        const hash = await sha256(payload);
+        const ck = 'i18n:' + lang + ':' + hash;
+        const mHit = memCache.get(ck);
+        if (mHit && (Date.now() - mHit.ts) < CACHE_TTL_MS) {
+          return new Response(JSON.stringify({ lang: lang, translations: mHit.translations, cache: 'mem' }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+        const kvRaw = await readKV(env, ck);
+        if (kvRaw) {
+          try {
+            const t = JSON.parse(kvRaw);
+            memCache.set(ck, { ts: Date.now(), translations: t });
+            return new Response(JSON.stringify({ lang: lang, translations: t, cache: 'kv' }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+          } catch (e) { /* corrupt KV entry — regenerate below */ }
+        }
+
+        const SYSTEM = 'You are a professional website UI translator. You always respond with valid JSON only.';
+        const USER = 'Translate the values of this JSON object from English into ' + I18N_LANG_NAMES[lang] + '.\n' +
+          'Rules:\n' +
+          '- Keep every key EXACTLY as given; return the same keys with translated values.\n' +
+          '- Values are HTML fragments: preserve all HTML tags and their attributes exactly.\n' +
+          '- Do not translate brand names (Power BI, Excel, PowerPoint, ECharts, Insight Analytics) or tickers.\n' +
+          '- Keep numbers, percentages and &-style entities intact.\n' +
+          '- Translate naturally for a marketing audience — fluent, not literal.\n' +
+          'Return ONLY a JSON object mapping each key to its translated HTML value.\n\n' + payload;
+        let groqRes, groqJson;
+        try {
+          groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({
+            model: 'llama-3.3-70b-versatile',
+            messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
+            temperature: 0.2,
+            max_tokens: 6000,
+            response_format: { type: 'json_object' }
+          }) });
+          groqJson = await groqRes.json();
+        } catch (e) {
+          return new Response(JSON.stringify({ error: 'translation request failed: ' + e.message }), { status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+        if (!groqRes.ok) {
+          return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes.status, groqResponse: JSON.stringify(groqJson).slice(0, 300) }), { status: groqRes.status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        }
+        let text = (groqJson.choices && groqJson.choices[0] && groqJson.choices[0].message && groqJson.choices[0].message.content) || '';
+        const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/); // Llama occasionally fences despite json mode
+        if (fence) text = fence[1].trim();
+        let parsed = {};
+        try { parsed = JSON.parse(text); } catch (e) {
+          const first = text.indexOf('{'), last = text.lastIndexOf('}');
+          if (first !== -1 && last > first) { try { parsed = JSON.parse(text.slice(first, last + 1)); } catch (e2) {} }
+        }
+        const out = {};
+        for (const k of keys) {
+          out[k] = (typeof parsed[k] === 'string' && parsed[k].length) ? parsed[k] : strings[k]; // missing keys fall back to English
+        }
+        memCache.set(ck, { ts: Date.now(), translations: out });
+        if (memCache.size > 100) { const o = [...memCache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0]; if (o) memCache.delete(o[0]); }
+        if (env && env.VISITOR_STATS) { try { ctx.waitUntil(env.VISITOR_STATS.put(ck, JSON.stringify(out), { expirationTtl: 30 * 24 * 60 * 60 })); } catch (e) {} }
+        return new Response(JSON.stringify({ lang: lang, translations: out, cache: 'miss' }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+      }
+
       const model = body.model || DEFAULT_MODEL;
       const isStreaming = body.stream === true;
       const maxTokens = body.max_tokens || 1000;
