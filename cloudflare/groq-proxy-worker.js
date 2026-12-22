@@ -35,9 +35,10 @@ const MAX_VISITS_KV = 2000;
 const I18N_LANGS = ['es', 'fr', 'de', 'pt', 'ru'];
 const I18N_LANG_NAMES = { es: 'Spanish', fr: 'French', de: 'German', pt: 'Portuguese', ru: 'Russian' };
 const COUNTRY_TO_LANG = {
-  // Spanish (US included: ~43M Spanish speakers, largest Spanish-speaking
-  // population after Mexico — flip to en by deleting the US line if unwanted)
-  US: 'es', MX: 'es', ES: 'es', AR: 'es', CO: 'es', CL: 'es', PE: 'es', VE: 'es', EC: 'es', BO: 'es',
+  // Spanish. US intentionally maps to ENGLISH (home-market adjacency — a US
+  // executive landing on Spanish copy reads as a glitch; Canada is also not
+  // mapped for the same reason). To serve Spanish in the US, add back US: 'es'.
+  MX: 'es', ES: 'es', AR: 'es', CO: 'es', CL: 'es', PE: 'es', VE: 'es', EC: 'es', BO: 'es',
   PY: 'es', UY: 'es', CR: 'es', PA: 'es', GT: 'es', HN: 'es', SV: 'es', NI: 'es', DO: 'es', CU: 'es',
   // French
   FR: 'fr', BE: 'fr', MC: 'fr', SN: 'fr', CI: 'fr', ML: 'fr', BF: 'fr', NE: 'fr', TG: 'fr', BJ: 'fr',
@@ -48,7 +49,9 @@ const COUNTRY_TO_LANG = {
   BR: 'pt', PT: 'pt', AO: 'pt', MZ: 'pt', CV: 'pt', GW: 'pt', ST: 'pt', TL: 'pt',
   // Russian
   RU: 'ru', BY: 'ru', KZ: 'ru', KG: 'ru', TJ: 'ru', UZ: 'ru', TM: 'ru', AZ: 'ru', AM: 'ru', GE: 'ru',
-  MD: 'ru', UA: 'ru', LV: 'ru', LT: 'ru', EE: 'ru'
+  MD: 'ru'
+  // UA, LV, LT, EE intentionally excluded: defaulting Ukrainian or Baltic
+  // visitors to Russian is politically fraught — they get English instead.
 };
 
 // Browser-like headers for outbound Groq calls. Groq's edge rejects the
@@ -1738,7 +1741,7 @@ export default {
       }
 
       const groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({ ...body, model, stream: isStreaming }) });
-      if (!groqRes.ok) { const err = await groqRes.text(); return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes.status, groqResponse: err.slice(0, 500), keyPrefix: GROQ_KEY.slice(0, 10) + '...' }), { status: groqRes.status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } }); }
+      if (!groqRes.ok) { const err = await groqRes.text(); return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes.status, groqResponse: err.slice(0, 500) }), { status: groqRes.status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } }); }
 
       if (isStreaming) {
         const enc = new TextEncoder(); let fullText = '';
