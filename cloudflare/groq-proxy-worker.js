@@ -1690,7 +1690,10 @@ export default {
         let groqRes, groqJson;
         try {
           groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({
-            model: 'llama-3.3-70b-versatile',
+            // llama-3.3-70b-versatile is no longer on this Groq account (403
+            // model-permissions). gpt-oss-120b: 131k ctx, json_mode, strong
+            // multilingual — verified present in the account model list.
+            model: 'openai/gpt-oss-120b',
             messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
             temperature: 0.2,
             max_tokens: 6000,
