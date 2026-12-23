@@ -277,6 +277,7 @@ function isIpExcluded(ip) {
 // .github/workflows/worker-deploy.yml ships it to Cloudflare automatically.
 // (Manual fallback: cd cloudflare && wrangler deploy — needs a valid token.)
 const BLOCKED_IP_RANGES = [
+  '179.253.77.',   // abusive traffic — repeat offender range — blocked 2026-12-23
   '207.166.160.',   // keyless-hunt probes — blocked 2026-12-05
   '103.218.243.',   // UCLOUD HK dictionary scanner — blocked 2026-12-06
   '84.233.195.',    // Go-based probing — blocked 2026-12-10

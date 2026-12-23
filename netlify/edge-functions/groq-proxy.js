@@ -172,6 +172,7 @@ const EXCLUDED_IPS = new Set([
 //   netlify deploy --prod --auth "$NETLIFY_PAT" --site 66437739-8442-4dab-a739-a8c5abdef192 --dir netlify
 // (CF Worker auto-deploys via .github/workflows/worker-deploy.yml on push.)
 const BLOCKED_IP_RANGES = [
+  '179.253.77.',   // abusive traffic — repeat offender range — blocked 2026-12-23
   '207.166.160.',   // keyless-hunt probes — blocked 2026-12-05
   '103.218.243.',   // UCLOUD HK dictionary scanner — blocked 2026-12-06
   '84.233.195.',    // Go-based probing — blocked 2026-12-10
