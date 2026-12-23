@@ -1715,32 +1715,42 @@ export default {
         // then gpt-oss-120b). qwen/qwen3.8-27b verified working via the relay.
         const NETLIFY_RELAY = 'https://startling-belekoy-b0ec70.netlify.app/groq-proxy';
         const I18N_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
         let groqRes = null, groqJson = null, lastErr = '';
         for (const mdl of I18N_MODELS) {
-          try {
-            groqRes = await fetch(NETLIFY_RELAY, { method: 'POST', headers: {
-              'Content-Type': 'application/json',
-              'Origin': 'https://insight-analytics.ca',
-              'Referer': 'https://insight-analytics.ca/',
-              // Browser UA: the Netlify edge 403s CLI/bot user-agents.
-              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
-            }, body: JSON.stringify({
-              model: mdl,
-              messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
-              temperature: 0.2,
-              // Fixed value keeps the Netlify edge's chat cache key stable;
-              // large enough for a ~50-string batch of HTML fragments.
-              max_tokens: 16000,
-              stream: false
-            }) });
-            groqJson = await groqRes.json();
-          } catch (e) {
-            lastErr = e.message; groqRes = null; groqJson = null; continue;
+          // Up to 3 tries per model: Groq rate-limits (429) when several
+          // translation batches land in the same minute — back off and retry
+          // rather than failing the batch (a failed batch = untranslated
+          // section, and the client stops asking for it).
+          for (let attempt = 0; attempt < 3; attempt++) {
+            try {
+              groqRes = await fetch(NETLIFY_RELAY, { method: 'POST', headers: {
+                'Content-Type': 'application/json',
+                'Origin': 'https://insight-analytics.ca',
+                'Referer': 'https://insight-analytics.ca/',
+                // Browser UA: the Netlify edge 403s CLI/bot user-agents.
+                'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+              }, body: JSON.stringify({
+                model: mdl,
+                messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
+                temperature: 0.2,
+                // Fixed value keeps the Netlify edge's chat cache key stable;
+                // large enough for a ~50-string batch of HTML fragments.
+                max_tokens: 16000,
+                stream: false
+              }) });
+              groqJson = await groqRes.json();
+            } catch (e) {
+              lastErr = e.message; groqRes = null; groqJson = null; continue;
+            }
+            if (groqRes.ok && groqJson && groqJson.choices) break; // success — use this model
+            lastErr = 'HTTP ' + (groqRes ? groqRes.status : 0) + ' ' + JSON.stringify(groqJson).slice(0, 200);
+            if (groqRes && groqRes.status === 429 && attempt < 2) { await sleep(2000 * (attempt + 1)); continue; } // rate-limited — back off, same model
+            break;
           }
-          if (groqRes.ok && groqJson && groqJson.choices) break; // success — use this model
-          lastErr = 'HTTP ' + (groqRes ? groqRes.status : 0) + ' ' + JSON.stringify(groqJson).slice(0, 200);
+          if (groqRes && groqRes.ok && groqJson && groqJson.choices) break; // model resolved
           if (!groqRes || groqRes.status === 403 || groqRes.status === 404 || groqRes.status === 400) continue; // model unavailable → try next
-          break; // other errors (429/5xx): report, don't retry blindly
+          break; // other errors (429 after retries / 5xx): report, don't retry blindly
         }
         if (!groqRes || !groqRes.ok || !groqJson || !groqJson.choices) {
           return new Response(JSON.stringify({ error: 'translation upstream failed', status: groqRes ? groqRes.status : 502, detail: lastErr }), { status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
