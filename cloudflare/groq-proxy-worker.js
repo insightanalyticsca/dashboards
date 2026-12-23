@@ -1704,26 +1704,34 @@ export default {
           '- Keep numbers, percentages and &-style entities intact.\n' +
           '- Translate naturally for a marketing audience — fluent, not literal.\n' +
           'Return ONLY a JSON object mapping each key to its translated HTML value.\n\n' + payload;
-        let groqRes, groqJson;
-        try {
-          groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({
-            // llama-3.3-70b-versatile is no longer on this Groq account (403
-            // model-permissions). gpt-oss-120b: 131k ctx, json_mode, strong
-            // multilingual — verified present in the account model list.
-            model: 'openai/gpt-oss-120b',
-            messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
-            temperature: 0.2,
-            // Raise max_tokens: a full-page batch of ~50 HTML strings needs far
-            // more than 6000 output tokens; truncated JSON = total fallback.
-            max_tokens: 20000,
-            response_format: { type: 'json_object' }
-          }) });
-          groqJson = await groqRes.json();
-        } catch (e) {
-          return new Response(JSON.stringify({ error: 'translation request failed: ' + e.message }), { status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        // Model fallback: Groq removes models from accounts without notice
+        // (llama-3.3-70b-versatile, then openai/gpt-oss-120b both returned
+        // 403 Forbidden). qwen/qwen3.8-27b verified working incl. json mode;
+        // gpt-oss-120b kept as fallback in case the reverse happens.
+        const I18N_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
+        let groqRes = null, groqJson = null, lastErr = '';
+        for (const mdl of I18N_MODELS) {
+          try {
+            groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({
+              model: mdl,
+              messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
+              temperature: 0.2,
+              // Raise max_tokens: a full-page batch of ~50 HTML strings needs far
+              // more than 6000 output tokens; truncated JSON = total fallback.
+              max_tokens: 20000,
+              response_format: { type: 'json_object' }
+            }) });
+            groqJson = await groqRes.json();
+          } catch (e) {
+            lastErr = e.message; groqRes = null; groqJson = null; continue;
+          }
+          if (groqRes.ok) break; // success — use this model
+          lastErr = 'HTTP ' + groqRes.status + ' ' + JSON.stringify(groqJson).slice(0, 200);
+          if (groqRes.status === 403 || groqRes.status === 404 || groqRes.status === 400) continue; // model unavailable → try next
+          break; // other errors (429/5xx): report, don't retry blindly
         }
-        if (!groqRes.ok) {
-          return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes.status, groqResponse: JSON.stringify(groqJson).slice(0, 300) }), { status: groqRes.status, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        if (!groqRes || !groqRes.ok) {
+          return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes ? groqRes.status : 502, groqResponse: lastErr }), { status: groqRes ? groqRes.status : 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         }
         let text = (groqJson.choices && groqJson.choices[0] && groqJson.choices[0].message && groqJson.choices[0].message.content) || '';
         const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/); // Llama occasionally fences despite json mode
