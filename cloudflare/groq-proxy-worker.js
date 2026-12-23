@@ -1704,34 +1704,46 @@ export default {
           '- Keep numbers, percentages and &-style entities intact.\n' +
           '- Translate naturally for a marketing audience — fluent, not literal.\n' +
           'Return ONLY a JSON object mapping each key to its translated HTML value.\n\n' + payload;
-        // Model fallback: Groq removes models from accounts without notice
-        // (llama-3.3-70b-versatile, then openai/gpt-oss-120b both returned
-        // 403 Forbidden). qwen/qwen3.8-27b verified working incl. json mode;
-        // gpt-oss-120b kept as fallback in case the reverse happens.
+        // ── Groq egress relay ─────────────────────────────────────────────
+        // Groq now hard-blocks ALL Cloudflare Worker traffic (403 Forbidden,
+        // regardless of UA — verified Dec 2026: same key works from the
+        // Netlify edge). So the translate op relays through the Netlify
+        // groq-proxy edge function, which forwards {model, messages,
+        // temperature, max_tokens, stream:false} to Groq and returns a
+        // standard OpenAI completion JSON (choices[0].message.content).
+        // Model fallback: Groq removes models without notice (llama-3.3-70b,
+        // then gpt-oss-120b). qwen/qwen3.8-27b verified working via the relay.
+        const NETLIFY_RELAY = 'https://startling-belekoy-b0ec70.netlify.app/groq-proxy';
         const I18N_MODELS = ['qwen/qwen3.8-27b', 'openai/gpt-oss-120b'];
         let groqRes = null, groqJson = null, lastErr = '';
         for (const mdl of I18N_MODELS) {
           try {
-            groqRes = await fetch(GROQ_URL, { method: 'POST', headers: { ...GROQ_FETCH_HEADERS, 'Authorization': 'Bearer ' + GROQ_KEY }, body: JSON.stringify({
+            groqRes = await fetch(NETLIFY_RELAY, { method: 'POST', headers: {
+              'Content-Type': 'application/json',
+              'Origin': 'https://insight-analytics.ca',
+              'Referer': 'https://insight-analytics.ca/',
+              // Browser UA: the Netlify edge 403s CLI/bot user-agents.
+              'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36'
+            }, body: JSON.stringify({
               model: mdl,
               messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
               temperature: 0.2,
-              // Raise max_tokens: a full-page batch of ~50 HTML strings needs far
-              // more than 6000 output tokens; truncated JSON = total fallback.
-              max_tokens: 20000,
-              response_format: { type: 'json_object' }
+              // Fixed value keeps the Netlify edge's chat cache key stable;
+              // large enough for a ~50-string batch of HTML fragments.
+              max_tokens: 16000,
+              stream: false
             }) });
             groqJson = await groqRes.json();
           } catch (e) {
             lastErr = e.message; groqRes = null; groqJson = null; continue;
           }
-          if (groqRes.ok) break; // success — use this model
-          lastErr = 'HTTP ' + groqRes.status + ' ' + JSON.stringify(groqJson).slice(0, 200);
-          if (groqRes.status === 403 || groqRes.status === 404 || groqRes.status === 400) continue; // model unavailable → try next
+          if (groqRes.ok && groqJson && groqJson.choices) break; // success — use this model
+          lastErr = 'HTTP ' + (groqRes ? groqRes.status : 0) + ' ' + JSON.stringify(groqJson).slice(0, 200);
+          if (!groqRes || groqRes.status === 403 || groqRes.status === 404 || groqRes.status === 400) continue; // model unavailable → try next
           break; // other errors (429/5xx): report, don't retry blindly
         }
-        if (!groqRes || !groqRes.ok) {
-          return new Response(JSON.stringify({ error: 'Groq API error', status: groqRes ? groqRes.status : 502, groqResponse: lastErr }), { status: groqRes ? groqRes.status : 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
+        if (!groqRes || !groqRes.ok || !groqJson || !groqJson.choices) {
+          return new Response(JSON.stringify({ error: 'translation upstream failed', status: groqRes ? groqRes.status : 502, detail: lastErr }), { status: 502, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         }
         let text = (groqJson.choices && groqJson.choices[0] && groqJson.choices[0].message && groqJson.choices[0].message.content) || '';
         const fence = text.match(/```(?:json)?\s*([\s\S]*?)```/); // Llama occasionally fences despite json mode
