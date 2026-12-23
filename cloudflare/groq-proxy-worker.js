@@ -1660,9 +1660,25 @@ export default {
           return new Response(JSON.stringify({ lang: lang, translations: {} }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         }
         const payload = JSON.stringify(strings);
-        if (keys.length > 200 || payload.length > 200 * 1024) {
+        // Limits sized for full-page runtime i18n: the client batches (~50 keys
+        // per request), but keep generous headroom (400 keys / 300 KB).
+        if (keys.length > 400 || payload.length > 300 * 1024) {
           return new Response(JSON.stringify({ error: 'payload too large', keys: keys.length }), { status: 413, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
         }
+
+        // gpt-oss models sometimes emit literal "\n" (backslash-n) sequences
+        // inside JSON string values, which render as visible "\n" in the page,
+        // and wrap values in stray newlines. Normalize every value before it is
+        // cached or returned: literal backslash-n/-r/-t → space, real newlines →
+        // single space (harmless in HTML, required for placeholder attributes).
+        const cleanStr = (v) => {
+          let s = String(v == null ? '' : v);
+          s = s.replace(/\\[nrt]/g, ' ');
+          s = s.replace(/\s*\n\s*/g, ' ');
+          s = s.replace(/\s{2,}/g, ' ');
+          return s.trim();
+        };
+        const cleanMap = (t) => { const o = {}; for (const k of Object.keys(t)) { o[k] = typeof t[k] === 'string' ? cleanStr(t[k]) : t[k]; } return o; };
 
         const hash = await sha256(payload);
         const ck = 'i18n:' + lang + ':' + hash;
@@ -1673,7 +1689,7 @@ export default {
         const kvRaw = await readKV(env, ck);
         if (kvRaw) {
           try {
-            const t = JSON.parse(kvRaw);
+            const t = cleanMap(JSON.parse(kvRaw)); // clean on read: older cache entries may contain literal \n
             memCache.set(ck, { ts: Date.now(), translations: t });
             return new Response(JSON.stringify({ lang: lang, translations: t, cache: 'kv' }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
           } catch (e) { /* corrupt KV entry — regenerate below */ }
@@ -1697,7 +1713,9 @@ export default {
             model: 'openai/gpt-oss-120b',
             messages: [ { role: 'system', content: SYSTEM }, { role: 'user', content: USER } ],
             temperature: 0.2,
-            max_tokens: 6000,
+            // Raise max_tokens: a full-page batch of ~50 HTML strings needs far
+            // more than 6000 output tokens; truncated JSON = total fallback.
+            max_tokens: 20000,
             response_format: { type: 'json_object' }
           }) });
           groqJson = await groqRes.json();
@@ -1717,7 +1735,7 @@ export default {
         }
         const out = {};
         for (const k of keys) {
-          out[k] = (typeof parsed[k] === 'string' && parsed[k].length) ? parsed[k] : strings[k]; // missing keys fall back to English
+          out[k] = (typeof parsed[k] === 'string' && parsed[k].length) ? cleanStr(parsed[k]) : strings[k]; // missing keys fall back to English
         }
         memCache.set(ck, { ts: Date.now(), translations: out });
         if (memCache.size > 100) { const o = [...memCache.entries()].sort((a, b) => a[1].ts - b[1].ts)[0]; if (o) memCache.delete(o[0]); }
