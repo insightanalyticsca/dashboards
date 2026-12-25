@@ -1003,34 +1003,50 @@ async function logVisit(request, env, ctx) {
   // and survives IP changes. Must run AFTER uid is parsed above.
   if (uid && EXCLUDED_UIDS.has(uid)) return null;
 
-  // ─── Referrer capture (added 2026-11-05) ──────────────────────────────
-  // The classifier at line 376 above already pulled `referrer` from the
-  // Referer header, but only used it to compute the boolean "has referrer /
-  // no referrer" realReason. The actual referrer URL was discarded.
+  // ─── Referrer capture (added 2026-11-05, extended 2026-12-25) ──────────
+  // Two potential sources, in priority order:
+  //
+  //   1. `ext_referrer` query param — the client beacon passes the visitor's
+  //      REAL referrer (document.referrer of the page they landed on, e.g.
+  //      https://www.google.com/ or https://linkedin.com/feed). This is the
+  //      only way to see where a visitor came from BEFORE the site: the
+  //      Referer header on the beacon request itself is always the site page
+  //      that loaded the pixel (insight-analytics.ca/...), never the
+  //      external source.
+  //
+  //   2. The Referer header on this request — useful only for non-beacon GETs
+  //      (bots/probes that hit the worker URL directly carrying a foreign
+  //      referrer). For real-visitor beacons this is always same-origin and
+  //      gets discarded below.
   //
   // For marketing insight (which sites link to insight-analytics.ca), we
-  // now capture the origin (scheme + host, no path/query/hash) so you can
-  // see "came from google.com" / "came from linkedin.com" without storing
-  // the full referrer URL (which often contains search query strings that
+  // capture the ORIGIN (scheme + host, no path/query/hash) so you can see
+  // "came from google.com" / "came from linkedin.com" without storing the
+  // full referrer URL (which often contains search query strings that
   // could leak PII like search terms).
   //
   // Same-origin referrers (insight-analytics.ca → insight-analytics.ca)
   // are discarded — they're internal nav, not a discovery source.
-  // Direct hits (no referrer header) are stored as '' (empty string),
+  // Direct hits (no referrer at all) are stored as '' (empty string),
   // which renders as '—' in the table.
   var referrerOrigin = '';
-  if (referrer && referrer !== 'direct') {
+  var extRef = '';
+  try { extRef = new URL(request.url).searchParams.get('ext_referrer') || ''; } catch(_) {}
+  // Prefer the client-supplied external referrer; fall back to the header.
+  var refSource = extRef || (referrer && referrer !== 'direct' ? referrer : '');
+  if (refSource) {
     try {
-      var refUrl = new URL(referrer);
+      var refUrl = new URL(refSource);
       var refHost = refUrl.hostname.replace(/^www\./, '').toLowerCase();
       // Drop same-origin referrers (internal navigation: user clicked a
       // link from /index.html to /faq/ — not useful as a discovery source)
-      if (refHost !== 'insight-analytics.ca' && refHost !== 'insightanalyticsca.github.io') {
+      // and the worker's own host (self-referrals).
+      if (refHost !== 'insight-analytics.ca' && refHost !== 'insightanalyticsca.github.io' && refHost !== 'groq-proxy.insight-analytics.workers.dev') {
         referrerOrigin = refUrl.protocol + '//' + refUrl.hostname;
       }
     } catch(e) {
       // Referrer was set but not a valid URL (rare). Store as-is, capped.
-      referrerOrigin = referrer.slice(0, 100);
+      referrerOrigin = refSource.slice(0, 100);
     }
   }
 
