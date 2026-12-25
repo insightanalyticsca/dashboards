@@ -828,7 +828,7 @@ function classifyIpType(cf) {
 // - This is a heuristic. Real devs sometimes browse from AWS at 5 AM.
 // - Compromised residential IPs (botnets) will score as "Likely Human".
 // - Cloud IPs running real Chrome UAs are ambiguous; we mark as Uncertain.
-function classifyRealBot(cf, headers, page, ipType) {
+function classifyRealBot(cf, headers, page, ipType, refInfo) {
   // Verified bot — Cloudflare-confirmed via reverse DNS. Authoritative.
   if (cf && cf.verifiedBotCategory) {
     return {
@@ -852,8 +852,27 @@ function classifyRealBot(cf, headers, page, ipType) {
     reasons.push('no User-Agent');
   }
 
-  // ── Signal 2: Referer presence (real browsers usually send one) ────
-  if (referrer === 'direct' || !referrer) {
+  // ── Signal 2: Referrer (truthful — from document.referrer when known) ─
+  // The beacon request's own Referer header is ALWAYS the site page for real
+  // visitors (the page loaded the pixel), so the old header-based signal
+  // carried no information — every browser visit said "has referrer" even
+  // for direct/typed hits. New beacons pass ext_referrer=document.referrer;
+  // refInfo.extPresent tells us that param was sent (possibly empty).
+  //   external  → "has referrer"  (-15, a real third-party source exists)
+  //   internal  → "internal nav"  (neutral — human on-site navigation)
+  //   direct    → "no referrer"   (+10 — typed URL / bookmark / stripped)
+  // Without the param (legacy client / direct probe) keep the header signal.
+  if (refInfo && refInfo.extPresent) {
+    if (refInfo.refKind === 'external') {
+      score -= 15;
+      reasons.push('has referrer');
+    } else if (refInfo.refKind === 'internal') {
+      reasons.push('internal nav');
+    } else {
+      score += 10;
+      reasons.push('no referrer');
+    }
+  } else if (referrer === 'direct' || !referrer) {
     score += 10;
     reasons.push('no referrer');
   } else {
@@ -971,9 +990,47 @@ async function logVisit(request, env, ctx) {
       try { var refUrl = new URL(referrer); page = refUrl.pathname.replace(/^\/dashboards\/?/, '') || 'index.html'; if (refUrl.hash) page += refUrl.hash; } catch(e) { page = referrer.slice(0, 80); }
     }
   }
+  // ─── Referrer kind resolution (2026-12-25b) ──────────────────────────
+  // Resolved BEFORE classification so the classifier uses the truthful
+  // signal. Priority order:
+  //   1. ext_referrer query param (client beacon → document.referrer):
+  //      ''            → 'direct'   (typed URL / bookmark / privacy-stripped)
+  //      same-origin   → 'internal' (navigated within the site)
+  //      external URL  → 'external' (google.com, linkedin.com, newsletter…)
+  //   2. Referer header fallback (legacy clients / direct probes). For real
+  //      browser beacons this is always the site itself → 'internal'.
+  // referrerOrigin stores ONLY the external origin (scheme + host, no
+  // path/query/hash — no search-term PII); direct/internal store ''. The
+  // dashboard renders '' as '—' plus a (direct)/(internal) marker from
+  // refKind, so empty cells are now self-explanatory.
+  var referrerOrigin = '';
+  var refKind = 'direct';
+  var extRaw = null;
+  try { extRaw = new URL(request.url).searchParams.get('ext_referrer'); } catch(_) {}
+  var extPresent = extRaw !== null;
+  var extRef = extRaw || '';
+  var refSrc = extPresent ? extRef : (referrer && referrer !== 'direct' ? referrer : '');
+  if (refSrc) {
+    try {
+      var refSrcUrl = new URL(refSrc);
+      var refSrcHost = refSrcUrl.hostname.replace(/^www\./, '').toLowerCase();
+      if (refSrcHost === 'insight-analytics.ca' || refSrcHost === 'insightanalyticsca.github.io' || refSrcHost === 'groq-proxy.insight-analytics.workers.dev') {
+        refKind = 'internal';
+      } else {
+        refKind = 'external';
+        referrerOrigin = refSrcUrl.protocol + '//' + refSrcUrl.hostname;
+      }
+    } catch(e) {
+      // Referrer was set but not a valid URL (rare). Store as-is, capped.
+      refKind = 'external';
+      referrerOrigin = refSrc.slice(0, 100);
+    }
+  }
+  var refInfo = { extPresent: extPresent, refKind: refKind };
+
   // Real/bot classification — uses static signals (ASN, UA, referrer, page).
-  // Must come AFTER `page` is resolved (it uses page for diagnostic-URL detection).
-  var realBot = classifyRealBot(cf, headers, page, ipType);
+  // Must come AFTER `page` and referrer kind are resolved (both feed signals).
+  var realBot = classifyRealBot(cf, headers, page, ipType, refInfo);
 
   var ip = request.headers.get('cf-connecting-ip') || headers.get('x-forwarded-for')?.split(',')[0]?.trim() || headers.get('x-real-ip') || 'unknown';
   ip = ip.replace(/^\[|\]$/g, '').trim();
@@ -1003,54 +1060,10 @@ async function logVisit(request, env, ctx) {
   // and survives IP changes. Must run AFTER uid is parsed above.
   if (uid && EXCLUDED_UIDS.has(uid)) return null;
 
-  // ─── Referrer capture (added 2026-11-05, extended 2026-12-25) ──────────
-  // Two potential sources, in priority order:
-  //
-  //   1. `ext_referrer` query param — the client beacon passes the visitor's
-  //      REAL referrer (document.referrer of the page they landed on, e.g.
-  //      https://www.google.com/ or https://linkedin.com/feed). This is the
-  //      only way to see where a visitor came from BEFORE the site: the
-  //      Referer header on the beacon request itself is always the site page
-  //      that loaded the pixel (insight-analytics.ca/...), never the
-  //      external source.
-  //
-  //   2. The Referer header on this request — useful only for non-beacon GETs
-  //      (bots/probes that hit the worker URL directly carrying a foreign
-  //      referrer). For real-visitor beacons this is always same-origin and
-  //      gets discarded below.
-  //
-  // For marketing insight (which sites link to insight-analytics.ca), we
-  // capture the ORIGIN (scheme + host, no path/query/hash) so you can see
-  // "came from google.com" / "came from linkedin.com" without storing the
-  // full referrer URL (which often contains search query strings that
-  // could leak PII like search terms).
-  //
-  // Same-origin referrers (insight-analytics.ca → insight-analytics.ca)
-  // are discarded — they're internal nav, not a discovery source.
-  // Direct hits (no referrer at all) are stored as '' (empty string),
-  // which renders as '—' in the table.
-  var referrerOrigin = '';
-  var extRef = '';
-  try { extRef = new URL(request.url).searchParams.get('ext_referrer') || ''; } catch(_) {}
-  // Prefer the client-supplied external referrer; fall back to the header.
-  var refSource = extRef || (referrer && referrer !== 'direct' ? referrer : '');
-  if (refSource) {
-    try {
-      var refUrl = new URL(refSource);
-      var refHost = refUrl.hostname.replace(/^www\./, '').toLowerCase();
-      // Drop same-origin referrers (internal navigation: user clicked a
-      // link from /index.html to /faq/ — not useful as a discovery source)
-      // and the worker's own host (self-referrals).
-      if (refHost !== 'insight-analytics.ca' && refHost !== 'insightanalyticsca.github.io' && refHost !== 'groq-proxy.insight-analytics.workers.dev') {
-        referrerOrigin = refUrl.protocol + '//' + refUrl.hostname;
-      }
-    } catch(e) {
-      // Referrer was set but not a valid URL (rare). Store as-is, capped.
-      referrerOrigin = refSource.slice(0, 100);
-    }
-  }
+  // (Referrer origin + refKind resolved above, before classification —
+  // see "Referrer kind resolution". The old capture block lived here.)
 
-  const visit = { ts: new Date().toISOString(), ip, country, city, ipType, asn, asOrganization, realLabel: realBot.label, realScore: realBot.score, realReason: realBot.reason, page, method: request.method, ua, site, uid, referrer: referrerOrigin };
+  const visit = { ts: new Date().toISOString(), ip, country, city, ipType, asn, asOrganization, realLabel: realBot.label, realScore: realBot.score, realReason: realBot.reason, page, method: request.method, ua, site, uid, referrer: referrerOrigin, refKind: refKind };
   visitLog.push(visit);
   if (visitLog.length > MAX_VISITS) visitLog.shift();
 
@@ -1299,13 +1312,13 @@ export default {
         if (siteFilter === 'main' || siteFilter === 'dashboards') { var s = cumulative.sites || {}; bucket = s[siteFilter] || { totalVisits: 0, ips: {}, devices: {} }; bucketLabel = siteFilter; }
         const deviceList = Object.entries(bucket.devices || {}).filter(([d]) => d.indexOf('Bot') !== 0).map(([d,c]) => ({ device: d, visits: c })).sort((a,b) => b.visits - a.visits);
         var ipGeo = {};
-        try { const bv = await readVisitLogKV(env); [...bv, ...visitLog].forEach(v => { if (v.ip && !ipGeo[v.ip]) ipGeo[v.ip] = { country: v.country||'unknown', city: v.city||'unknown', ipType: v.ipType||'Unknown ASN', asn: v.asn||0, asOrganization: v.asOrganization||'', lastSeen: v.ts, device: v.ua?parseDeviceUA(v.ua):'unknown', uid: v.uid||'', referrer: v.referrer||'' }; }); } catch(e) {}
+        try { const bv = await readVisitLogKV(env); [...bv, ...visitLog].forEach(v => { if (v.ip && !ipGeo[v.ip]) ipGeo[v.ip] = { country: v.country||'unknown', city: v.city||'unknown', ipType: v.ipType||'Unknown ASN', asn: v.asn||0, asOrganization: v.asOrganization||'', lastSeen: v.ts, device: v.ua?parseDeviceUA(v.ua):'unknown', uid: v.uid||'', referrer: v.referrer||'', refKind: v.refKind||'' }; }); } catch(e) {}
         const ipList = Object.entries(bucket.ips||{}).filter(([ip]) => !isIpExcluded(ip)).filter(([ip]) => { // Also drop IPs whose most-recent visit had an excluded UID (added 2026-11-10).
           // This filters the all-time IP list down by UID — catches rotating
           // WARP IPs that were previously attributed to an excluded device.
           var g0 = ipGeo[ip] || {};
           return !(g0.uid && EXCLUDED_UIDS.has(g0.uid));
-        }).map(([ip,c]) => { var g = ipGeo[ip]||{}; return { ip: redactIp(ip), visits: c, country: g.country||'unknown', city: g.city||'unknown', ipType: g.ipType||'Unknown ASN', asn: g.asn||0, asOrganization: g.asOrganization||'', lastSeen: g.lastSeen||'', device: g.device||'unknown', uid: g.uid||'', referrer: g.referrer||'' }; }).sort((a,b) => b.visits - a.visits);
+        }).map(([ip,c]) => { var g = ipGeo[ip]||{}; return { ip: redactIp(ip), visits: c, country: g.country||'unknown', city: g.city||'unknown', ipType: g.ipType||'Unknown ASN', asn: g.asn||0, asOrganization: g.asOrganization||'', lastSeen: g.lastSeen||'', device: g.device||'unknown', uid: g.uid||'', referrer: g.referrer||'', refKind: g.refKind||'' }; }).sort((a,b) => b.visits - a.visits);
         return new Response(JSON.stringify({ site: bucketLabel, totalVisits: bucket.totalVisits||0, distinctDevices: deviceList.length, distinctIPs: ipList.length, distinctVisitors: Object.keys(bucket.uuids||{}).length, devices: deviceList, ips: ipList, capturedAt: new Date().toISOString() }), { status: 200, headers: { 'Content-Type': 'application/json', ...corsHeaders(origin) } });
       }
 
