@@ -389,9 +389,9 @@ var codexMonitor = {
   lastSeen: null
 };
 
-// Cloudflare Workers Builds preview origins for this worker only.
-// Branch previews use <branch>-groq-proxy.insight-analytics.workers.dev.
-// The slug constraint prevents arbitrary workers.dev origins from being trusted.
+// Cloudflare Workers Builds preview origins for the Insight Analytics SITE Worker.
+// The browser Origin is <deployment>-insight-analytics.insight-analytics.workers.dev;
+// it is not a groq-proxy Worker hostname. Keep this suffix narrowly scoped.
 function isAllowedOrigin(origin) {
   if (!origin) return false;
   if (ALLOWED_ORIGINS.includes(origin)) return true;
@@ -404,7 +404,7 @@ function isAllowedOrigin(origin) {
       parsed.pathname === '/' &&
       parsed.search === '' &&
       parsed.hash === '' &&
-      /^[a-z0-9]+(?:-[a-z0-9]+)*-groq-proxy\.insight-analytics\.workers\.dev$/i.test(parsed.hostname);
+      /^[a-z0-9]+(?:-[a-z0-9]+)*-insight-analytics\.insight-analytics\.workers\.dev$/i.test(parsed.hostname);
   } catch (_) {
     return false;
   }
