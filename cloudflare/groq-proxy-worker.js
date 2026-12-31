@@ -401,7 +401,7 @@ function isAllowedOrigin(origin) {
       parsed.port === '' &&
       parsed.username === '' &&
       parsed.password === '' &&
-      parsed.pathname === '' &&
+      parsed.pathname === '/' &&
       parsed.search === '' &&
       parsed.hash === '' &&
       /^[a-z0-9]+(?:-[a-z0-9]+)*-groq-proxy\.groq-proxy\.workers\.dev$/i.test(parsed.hostname);
