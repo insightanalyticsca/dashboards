@@ -117,6 +117,40 @@ jobs:
           print("Live Groq chat passed:", answer)
           PY
 
+      - name: Verify assistant startup ping
+        if: steps.secret-check.outputs.has_token == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --fail --silent --show-error --max-time 30 \
+            -H "Origin: https://insight-analytics.ca" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            --data '{"model":"qwen/qwen3.8-27b","messages":[{"role":"user","content":"ping"}],"max_tokens":1,"stream":false}' \
+            "https://groq-proxy.insight-analytics.workers.dev/groq-proxy")"
+          CHAT_RESPONSE="$response" python - <<'PY'
+          import json, os, sys
+          data = json.loads(os.environ["CHAT_RESPONSE"])
+          answer = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+          if not answer.strip():
+              sys.exit("Assistant startup ping returned an empty response.")
+          print("Assistant startup ping passed.")
+          PY
+      - name: Verify streaming chat used by the site assistant
+        if: steps.secret-check.outputs.has_token == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          response="$(curl --fail --silent --show-error --max-time 45 -N \
+            -H "Origin: https://insight-analytics.ca" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            --data '{"model":"qwen/qwen3.8-27b","messages":[{"role":"user","content":"Reply with exactly STREAM_OK."}],"temperature":0,"max_tokens":24,"stream":true}' \
+            "https://groq-proxy.insight-analytics.workers.dev/groq-proxy")"
+          printf '%s\\n' "$response"
+          grep -Fq 'data: [DONE]' <<< "$response"
+          grep -Fq '"content"' <<< "$response"
+          echo "Streaming chat passed."
       - name: Summary
         run: |
           if [ "${{ steps.secret-check.outputs.has_token }}" = "true" ]; then
