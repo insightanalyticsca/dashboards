@@ -389,15 +389,39 @@ var codexMonitor = {
   lastSeen: null
 };
 
+// Cloudflare Workers Builds preview origins for this worker only.
+// Branch previews use <branch>-groq-proxy.groq-proxy.workers.dev.
+// The slug constraint prevents arbitrary workers.dev origins from being trusted.
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.includes(origin)) return true;
+  try {
+    const parsed = new URL(origin);
+    return parsed.protocol === 'https:' &&
+      parsed.port === '' &&
+      parsed.username === '' &&
+      parsed.password === '' &&
+      parsed.pathname === '' &&
+      parsed.search === '' &&
+      parsed.hash === '' &&
+      /^[a-z0-9]+(?:-[a-z0-9]+)*-groq-proxy\\.groq-proxy\\.workers\\.dev$/i.test(parsed.hostname);
+  } catch (_) {
+    return false;
+  }
+}
+
 function corsHeaders(origin) {
-  const allow = ALLOWED_ORIGINS.includes(origin) ? origin : ALLOWED_ORIGINS[0];
-  return {
-    'Access-Control-Allow-Origin': allow,
+  const headers = {
     'Access-Control-Allow-Methods': 'POST, OPTIONS, GET',
     'Access-Control-Allow-Headers': 'Content-Type, X-Page, X-Page-Url',
     'Access-Control-Max-Age': '86400',
     'Vary': 'Origin'
   };
+  // Never substitute the production origin for an untrusted request origin.
+  if (isAllowedOrigin(origin)) {
+    headers['Access-Control-Allow-Origin'] = origin;
+  }
+  return headers;
 }
 
 const memCache = new Map();
