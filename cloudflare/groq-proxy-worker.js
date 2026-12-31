@@ -390,7 +390,7 @@ var codexMonitor = {
 };
 
 // Cloudflare Workers Builds preview origins for this worker only.
-// Branch previews use <branch>-groq-proxy.groq-proxy.workers.dev.
+// Branch previews use <branch>-groq-proxy.insight-analytics.workers.dev.
 // The slug constraint prevents arbitrary workers.dev origins from being trusted.
 function isAllowedOrigin(origin) {
   if (!origin) return false;
