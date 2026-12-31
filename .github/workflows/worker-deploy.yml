@@ -82,6 +82,41 @@ jobs:
           cat /tmp/stats.json
           echo
 
+      - name: Verify production and Preview CORS plus live chat
+        if: steps.secret-check.outputs.has_token == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          endpoint="https://groq-proxy.insight-analytics.workers.dev/groq-proxy"
+          for origin in \
+            "https://insight-analytics.ca" \
+            "https://89e8e01d-insight-analytics.insight-analytics.workers.dev"; do
+            headers="$(curl --silent --show-error --max-time 15 -D - -o /dev/null \
+              -X OPTIONS \
+              -H "Origin: $origin" \
+              -H "Access-Control-Request-Method: POST" \
+              -H "Access-Control-Request-Headers: content-type" \
+              "$endpoint")"
+            printf '%s\\n' "$headers"
+            grep -Fqi "access-control-allow-origin: $origin" <<< "$headers"
+          done
+          echo "Production and Preview Groq CORS preflights passed."
+          response="$(curl --fail --silent --show-error --max-time 45 \
+            -H "Origin: https://insight-analytics.ca" \
+            -H "Content-Type: application/json" \
+            -X POST \
+            --data '{"model":"qwen/qwen3.8-27b","messages":[{"role":"user","content":"Reply with exactly OK."}],"temperature":0,"max_tokens":8,"stream":false}' \
+            "$endpoint")"
+          echo "Chat response: $response"
+          CHAT_RESPONSE="$response" python - <<'PY'
+          import json, os, sys
+          data = json.loads(os.environ["CHAT_RESPONSE"])
+          answer = data.get("choices", [{}])[0].get("message", {}).get("content", "")
+          if not answer.strip():
+              sys.exit("Groq chat returned an empty assistant message.")
+          print("Live Groq chat passed:", answer)
+          PY
+
       - name: Summary
         run: |
           if [ "${{ steps.secret-check.outputs.has_token }}" = "true" ]; then
