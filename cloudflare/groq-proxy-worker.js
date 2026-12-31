@@ -404,7 +404,7 @@ function isAllowedOrigin(origin) {
       parsed.pathname === '' &&
       parsed.search === '' &&
       parsed.hash === '' &&
-      /^[a-z0-9]+(?:-[a-z0-9]+)*-groq-proxy\\.groq-proxy\\.workers\\.dev$/i.test(parsed.hostname);
+      /^[a-z0-9]+(?:-[a-z0-9]+)*-groq-proxy\.groq-proxy\.workers\.dev$/i.test(parsed.hostname);
   } catch (_) {
     return false;
   }
